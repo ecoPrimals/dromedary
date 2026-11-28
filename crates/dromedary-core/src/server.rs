@@ -172,6 +172,9 @@ async fn route_request(
     };
 
     let path = req.uri().path().to_string();
+    // What follows the "?" goes on to a proxied backend with the path, as the visitor sent it.
+    // Route matching and static files use the path alone.
+    let query = req.uri().query().map(|q| q.to_string());
     let method = match req.method().clone() {
         axum::http::Method::GET => reqwest::Method::GET,
         axum::http::Method::POST => reqwest::Method::POST,
@@ -188,6 +191,13 @@ async fn route_request(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
+    // The visitor's own User-Agent goes on to the backend. reqwest sends none of its own, so without this
+    // every visitor reaches the backend with no User-Agent and a crawler cannot be told from a browser.
+    let user_agent = req.headers()
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
     let body_bytes = match axum::body::to_bytes(req.into_body(), 10 * 1024 * 1024).await {
         Ok(b) if !b.is_empty() => Some(b),
         _ => None,
@@ -197,14 +207,15 @@ async fn route_request(
     for route in &site.routes {
         let route_path = route.path.trim_end_matches('*');
         if path.starts_with(route_path) {
-            return serve_backend(&route.backend, &path, client_ip, method, body_bytes, content_type).await;
+            return serve_backend(&route.backend, &path, client_ip, method, body_bytes, content_type, user_agent, query, Some(hostname)).await;
         }
     }
 
-    serve_backend(&site.backend, &path, client_ip, method, body_bytes, content_type).await
+    serve_backend(&site.backend, &path, client_ip, method, body_bytes, content_type, user_agent, query, Some(hostname)).await
 }
 
 /// Serve a request against a specific backend.
+#[allow(clippy::too_many_arguments)]
 async fn serve_backend(
     backend: &SiteBackend,
     path: &str,
@@ -212,6 +223,9 @@ async fn serve_backend(
     method: reqwest::Method,
     body: Option<Bytes>,
     content_type: Option<String>,
+    user_agent: Option<String>,
+    query: Option<String>,
+    original_host: Option<&str>,
 ) -> Response {
     match backend {
         SiteBackend::Redirect { target } => {
@@ -268,7 +282,10 @@ async fn serve_backend(
                 }
             }
             let scheme = if upstream.starts_with("http://") || upstream.starts_with("https://") { "" } else { "http://" };
-            let url = format!("{scheme}{upstream}{target_path}");
+            let url = match query.as_deref() {
+                Some(q) if !q.is_empty() => format!("{scheme}{upstream}{target_path}?{q}"),
+                _ => format!("{scheme}{upstream}{target_path}"),
+            };
             tracing::debug!("🐪 proxy {method} → {url}");
 
             let client = reqwest::Client::builder()
@@ -280,8 +297,15 @@ async fn serve_backend(
             if let Some(ip) = client_ip {
                 upstream_req = upstream_req.header("X-Forwarded-For", ip.to_string());
             }
+            if let Some(host) = original_host {
+                upstream_req = upstream_req.header("Host", host);
+                upstream_req = upstream_req.header("X-Forwarded-Host", host);
+            }
             if let Some(ct) = content_type {
                 upstream_req = upstream_req.header("Content-Type", ct);
+            }
+            if let Some(ua) = user_agent {
+                upstream_req = upstream_req.header("User-Agent", ua);
             }
             if let Some(b) = body {
                 upstream_req = upstream_req.body(b);
