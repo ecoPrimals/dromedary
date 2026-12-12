@@ -159,9 +159,10 @@ pub async fn serve_https(
                                 app.oneshot(req).await
                             }
                         });
+                        // with_upgrades: FootPrint Agent WS (/ws/bridge) needs 101 tunnel
                         if let Err(e) = hyper_util::server::conn::auto::Builder::new(
                             hyper_util::rt::TokioExecutor::new()
-                        ).serve_connection(io, service).await {
+                        ).serve_connection_with_upgrades(io, service).await {
                             tracing::debug!("🐪 TLS conn error from {peer}: {e}");
                         }
                     }
@@ -177,6 +178,177 @@ pub async fn serve_https(
     }
 
     Ok(())
+}
+
+fn is_websocket_upgrade(req: &Request) -> bool {
+    req.headers()
+        .get(axum::http::header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("websocket"))
+        .unwrap_or(false)
+}
+
+fn proxy_upstream_for(
+    site: &crate::config::DromedarySite,
+    path: &str,
+) -> Option<(String, Option<String>)> {
+    for route in &site.routes {
+        let route_path = route.path.trim_end_matches('*');
+        if path.starts_with(route_path) {
+            return match &route.backend {
+                SiteBackend::Proxy { upstream, strip_prefix } => {
+                    Some((upstream.clone(), strip_prefix.clone()))
+                }
+                _ => None,
+            };
+        }
+    }
+    match &site.backend {
+        SiteBackend::Proxy { upstream, strip_prefix } => {
+            Some((upstream.clone(), strip_prefix.clone()))
+        }
+        _ => None,
+    }
+}
+
+fn upstream_hostport(upstream: &str) -> String {
+    let bare = upstream
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    bare.split('/').next().unwrap_or(bare).to_string()
+}
+
+/// Tunnel a WebSocket upgrade to a local upstream (FootPrint Agent /ws/bridge).
+async fn proxy_websocket(mut req: Request, upstream: &str, strip_prefix: Option<&str>) -> Response {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let addr = upstream_hostport(upstream);
+    let mut path_q = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| req.uri().path().to_string());
+    if let Some(prefix) = strip_prefix {
+        if let Some(rest) = path_q.strip_prefix(prefix) {
+            path_q = if rest.is_empty() || rest.starts_with('?') {
+                format!("/{rest}")
+            } else if rest.starts_with('/') {
+                rest.to_string()
+            } else {
+                format!("/{rest}")
+            };
+        }
+    }
+
+    let mut upstream_tcp = match TcpStream::connect(&addr).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("🐪 ws upstream connect {addr}: {e}");
+            return (StatusCode::BAD_GATEWAY, format!("ws upstream: {e}")).into_response();
+        }
+    };
+
+    let mut req_buf = format!("GET {path_q} HTTP/1.1\r\nHost: {addr}\r\n");
+    for (name, value) in req.headers().iter() {
+        if name == axum::http::header::HOST {
+            continue;
+        }
+        if let Ok(v) = value.to_str() {
+            req_buf.push_str(name.as_str());
+            req_buf.push_str(": ");
+            req_buf.push_str(v);
+            req_buf.push_str("\r\n");
+        }
+    }
+    req_buf.push_str("\r\n");
+
+    if let Err(e) = upstream_tcp.write_all(req_buf.as_bytes()).await {
+        return (StatusCode::BAD_GATEWAY, format!("ws write: {e}")).into_response();
+    }
+
+    let mut header_buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 512];
+    loop {
+        let n = match upstream_tcp.read(&mut tmp).await {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                return (StatusCode::BAD_GATEWAY, format!("ws read: {e}")).into_response();
+            }
+        };
+        header_buf.extend_from_slice(&tmp[..n]);
+        if header_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+        if header_buf.len() > 64 * 1024 {
+            return (StatusCode::BAD_GATEWAY, "ws headers too large").into_response();
+        }
+    }
+
+    let header_end = header_buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4)
+        .unwrap_or(header_buf.len());
+    let header_bytes = header_buf[..header_end].to_vec();
+    let leftover = header_buf[header_end..].to_vec();
+    let header_str = String::from_utf8_lossy(&header_bytes);
+    let status_line = header_str.lines().next().unwrap_or("");
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(502);
+
+    if status_code != 101 {
+        tracing::warn!("🐪 ws upstream not 101: {status_line}");
+        return (
+            StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY),
+            format!("ws upgrade refused: {status_line}"),
+        )
+            .into_response();
+    }
+
+    let on_upgrade = hyper::upgrade::on(&mut req);
+    tokio::spawn(async move {
+        match on_upgrade.await {
+            Ok(upgraded) => {
+                let mut client = hyper_util::rt::TokioIo::new(upgraded);
+                if !leftover.is_empty() {
+                    let _ = AsyncWriteExt::write_all(&mut client, &leftover).await;
+                }
+                if let Err(e) = tokio::io::copy_bidirectional(&mut client, &mut upstream_tcp).await
+                {
+                    tracing::debug!("🐪 ws tunnel closed: {e}");
+                }
+            }
+            Err(e) => tracing::warn!("🐪 client ws upgrade failed: {e}"),
+        }
+    });
+
+    let mut builder = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
+    for line in header_str.lines().skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let k = k.trim();
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("transfer-encoding")
+                || k.eq_ignore_ascii_case("content-length")
+            {
+                continue;
+            }
+            builder = builder.header(k, v);
+        }
+    }
+    tracing::debug!("🐪 ws 101 → {addr}{path_q}");
+    builder
+        .body(axum::body::Body::empty())
+        .unwrap_or_else(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("ws response: {e}")).into_response()
+        })
 }
 
 /// Route a request to the correct backend based on hostname.
@@ -203,6 +375,14 @@ async fn route_request(
         tracing::debug!("🐪 no site for host={hostname}");
         return (StatusCode::NOT_FOUND, format!("unknown host: {hostname}")).into_response();
     };
+
+    // WebSocket must upgrade before body is consumed (FootPrint Agent red → green).
+    if is_websocket_upgrade(&req) {
+        if let Some((upstream, strip)) = proxy_upstream_for(site, &path) {
+            return proxy_websocket(req, &upstream, strip.as_deref()).await;
+        }
+        return (StatusCode::BAD_GATEWAY, "ws: no proxy upstream for path").into_response();
+    }
 
     let method = match req.method().clone() {
         axum::http::Method::GET => reqwest::Method::GET,

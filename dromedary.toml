@@ -77,6 +77,12 @@ path = "/ext*"
 [sites.routes.backend]
 type = "proxy"
 upstream = "http://127.0.0.1:3002"
+# Agent / eyes / petalTongue WebSocket bridges (FootPrint red Agent dot)
+[[sites.routes]]
+path = "/ws*"
+[sites.routes.backend]
+type = "proxy"
+upstream = "http://127.0.0.1:3002"
 
 # === OUTER TRANS - primals.eco (gate handles host routing) ===
 [[sites]]
