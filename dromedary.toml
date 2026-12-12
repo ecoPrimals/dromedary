@@ -126,6 +126,14 @@ hostnames = ["primal.eco", "www.primal.eco"]
 type = "redirect"
 target = "https://primals.eco"
 
+# === Wave F — git forge face → local Forgejo (not GaiaGate catch-all) ===
+[[sites]]
+hostnames = ["git.primals.eco", "www.git.primals.eco", "forge.primals.eco"]
+compress = true
+[sites.backend]
+type = "proxy"
+upstream = "http://127.0.0.1:3000"
+
 # === Catch-all wildcard ===
 [[sites]]
 hostnames = ["*"]
