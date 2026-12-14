@@ -36,9 +36,50 @@ blocked_cidrs = [
 ]
 poison_body = "403 - BLACKWALL. Sovereign infrastructure. AGPL-3.0-or-later."
 
-# === CIS FACE - nestgate.io → gaia-hud :8095 (not gate Aperture stub) ===
+# === CIS FACE - nestgate.io SPA → petalTongue :8097 · API peel → gaia-hud :8095 ===
 [[sites]]
-hostnames = ["nestgate.io", "www.nestgate.io", "hud.nestgate.io", "gaia.nestgate.io", "api.nestgate.io", "tower.nestgate.io", "beacon.nestgate.io", "mcp.nestgate.io", "agent.nestgate.io"]
+hostnames = ["nestgate.io", "www.nestgate.io"]
+compress = true
+[sites.backend]
+type = "proxy"
+upstream = "http://127.0.0.1:8097"
+[[sites.routes]]
+path = "/api/*"
+[sites.routes.backend]
+type = "proxy"
+upstream = "http://127.0.0.1:8095"
+[[sites.routes]]
+path = "/data/*"
+[sites.routes.backend]
+type = "proxy"
+upstream = "http://127.0.0.1:8095"
+[[sites.routes]]
+path = "/as/*"
+[sites.routes.backend]
+type = "proxy"
+upstream = "http://127.0.0.1:8095"
+[[sites.routes]]
+path = "/senses*"
+[sites.routes.backend]
+type = "proxy"
+upstream = "http://127.0.0.1:8095"
+
+# Preview dual-serve (Wave 3) — same SPA, named host
+[[sites]]
+hostnames = ["petal.nestgate.io"]
+compress = true
+[sites.backend]
+type = "proxy"
+upstream = "http://127.0.0.1:8097"
+[[sites.routes]]
+path = "/api/*"
+[sites.routes.backend]
+type = "proxy"
+upstream = "http://127.0.0.1:8095"
+
+# nestgate tool/API hosts stay on gaia-hud
+[[sites]]
+hostnames = ["hud.nestgate.io", "gaia.nestgate.io", "api.nestgate.io", "tower.nestgate.io", "beacon.nestgate.io", "mcp.nestgate.io", "agent.nestgate.io"]
 compress = true
 [sites.backend]
 type = "proxy"
